@@ -132,7 +132,7 @@ One JSON file per repository; `lathe pipelines apply <file|dir>` registers them
 | `artifacts` | globs kept after the run |
 | `status` | check name on GitHub (default: the part of `name` after `/`) |
 | `environment` | `{ name, url? }`: each trusted run is a GitHub deployment |
-| `run_by` | GitHub logins that may start it with a `/run` comment; required for pipelines with `secrets` or `environment` |
+| `run_by` | GitHub logins that may start it with a `/run` comment, or `@org` for every member of the repository's organization; required for pipelines with `secrets` or `environment` |
 | `code_scanning` | upload the run's `.sarif` artifacts to code scanning |
 | `checkout` | `{ depth, submodules, repos }`; `repos` lists `owner/name` repositories the steps clone themselves (private dependencies): a trusted run gets a GitHub App token that can only read those, for an hour, and git in the job uses it for their https, ssh and `gh-<name>` URLs |
 
@@ -151,6 +151,7 @@ to the runner account with an SSH alias `gh-<name>`.
 | Commit statuses | read & write | fallback when Checks is not granted |
 | Deployments | read & write | `environment` pipelines |
 | Code scanning alerts | read & write | SARIF uploads |
+| Members (organization) | read | telling organization members apart for `/run` and `run_by: ["@org"]` (private members are hidden otherwise) |
 
 No webhook is needed; leave it inactive.
 
