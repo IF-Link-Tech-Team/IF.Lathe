@@ -341,7 +341,7 @@ test("comment commands: /rerun and /run follow write access, run_by and the pipe
   const outcomes = await handleCommands(db, target);
   const said = (i: number) => outcomes[i].outcome;
   assert.deepEqual(reruns, [{ pr: 5, names: null, by: "owner" }, { pr: 5, names: ["ios"], by: "alice" }]);
-  assert.match(said(2), /mallory 对仓库没有写权限/);
+  assert.match(said(2), /mallory 不是组织成员，对仓库也没有写权限/);
   assert.match(said(3), /没有这些检查：nope/);
   assert.match(said(4), /ci-approved/);
   assert.deepEqual(runs, [
@@ -350,7 +350,7 @@ test("comment commands: /rerun and /run follow write access, run_by and the pipe
     { pipeline: "app/deploy", ref: "refs/heads/main", commit: OLD, inputs: {}, by: "deployer" },
   ]);
   assert.match(said(5), /已开始 app\/check @ ccccccc/);
-  assert.match(said(6), /mallory 对仓库没有写权限，不能手动运行/);
+  assert.match(said(6), /mallory 不是组织成员，对仓库也没有写权限，不能手动运行/);
   assert.match(said(7), /只允许 @deployer 手动运行/);
   assert.match(said(9), /没有这些输入：NOPE（可用：RELEASE_SHA）/);
   assert.match(said(10), /只从 main 运行/);
@@ -367,4 +367,69 @@ test("comment commands: /rerun and /run follow write access, run_by and the pipe
   // The same comments again: nothing is done twice.
   assert.deepEqual(await handleCommands(db, target), []);
   assert.equal(runs.length + reruns.length, 5);
+});
+
+test("run_by @org: any organization member, once the App may read members; until then a clear refusal", async () => {
+  const project = ensureProject(db);
+  const app = hooks.githubApp(db, project.workspace_id)!;
+  const MAIN = "9".repeat(40);
+  const fake = (membersPermission: boolean) => {
+    const checkRuns: any[] = [];
+    let comments: any[] = [];
+    const fetchImpl = (async (url: string, init: any = {}) => {
+      if (url.endsWith("/access_tokens")) return Response.json({ token: "ghs_org", expires_at: new Date(Date.now() + 3_600_000).toISOString() }, { status: 201 });
+      if (/\/app\/installations\/\d+$/.test(url)) return Response.json({ permissions: membersPermission ? { members: "read", checks: "write" } : { checks: "write" } });
+      const member = /\/orgs\/acme\/members\/([^/]+)$/.exec(url);
+      if (member) return new Response(null, { status: membersPermission && member[1] === "teammate" ? 204 : 404 });
+      const path = url.replace("https://api.github.com/repos/acme/svc", "");
+      if (path.startsWith("/issues/comments")) return Response.json(comments);
+      if (/^\/issues\/\d+\/comments$/.test(path)) return Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
+      if (/^\/collaborators\/[^/]+\/permission$/.test(path)) return Response.json({ permission: "read" });
+      if (path === "/branches/main") return Response.json({ commit: { sha: MAIN } });
+      if (path === "/check-runs") {
+        checkRuns.push(JSON.parse(init.body));
+        return Response.json({ id: 1 }, { status: 201 });
+      }
+      return Response.json({ message: "unexpected " + url }, { status: 404 });
+    }) as typeof fetch;
+    return { fetchImpl, checkRuns, setComments: (c: any[]) => (comments = c) };
+  };
+  const runs: any[] = [];
+  const target = (installationId: string, fetchImpl: typeof fetch) => ({
+    github: { app: app.app, installationId },
+    repo: "acme/svc",
+    pulls: [],
+    checks: [],
+    rerun: () => [],
+    pipelines: [
+      { id: "d1", name: "svc/deploy", status: "deploy", config: { steps: [], branch: "main", secrets: { KEY: "SVC__KEY" }, run_by: ["@org"] } },
+      { id: "c1", name: "svc/check", status: "check", config: { steps: [], branch: "main" } },
+    ] as any[],
+    run: (pipeline: any, input: any, by: string) => {
+      runs.push({ pipeline: pipeline.name, commit: input.commit, by });
+      return `run_${runs.length}`;
+    },
+    fetchImpl,
+  });
+  let next = 1000;
+  const comment = (login: string, body: string) => ({
+    id: next++, body, author_association: "CONTRIBUTOR", user: { login, type: "User" }, issue_url: "https://api.github.com/repos/acme/svc/issues/3",
+    html_url: "https://github.com/acme/svc/issues/3#c", created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+  });
+
+  // With Members read: a member with only read access may deploy and run checks; an outsider may not.
+  const granted = fake(true);
+  await handleCommands(db, target("21", granted.fetchImpl));
+  granted.setComments([comment("teammate", "/run deploy"), comment("teammate", "/run check"), comment("outsider", "/run check")]);
+  const outcomes = await handleCommands(db, target("21", granted.fetchImpl));
+  assert.deepEqual(runs.map((r) => [r.pipeline, r.by]), [["svc/deploy", "teammate"], ["svc/check", "teammate"]]);
+  assert.match(outcomes[2].outcome, /outsider 不是组织成员，对仓库也没有写权限/);
+
+  // Without it, members cannot be told apart, and the refusal says why.
+  const missing = fake(false);
+  await handleCommands(db, target("22", missing.fetchImpl));
+  missing.setComments([comment("teammate", "/run deploy")]);
+  const refused = await handleCommands(db, target("22", missing.fetchImpl));
+  assert.match(refused[0].outcome, /不是组织成员/);
+  assert.equal(runs.length, 2);
 });

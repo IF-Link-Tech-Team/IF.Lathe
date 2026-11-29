@@ -62,6 +62,25 @@ export async function scopedReadToken(app: GithubCredentials, installationId: st
   return ((await res.json()) as any).token;
 }
 
+/**
+ * The installation's granted permissions (contents, checks, members, …), as
+ * GitHub reports them; cached ten minutes. An org owner may change them at
+ * any time, so a missing one is asked for again later.
+ */
+const permissionCache = new Map<string, { permissions: Record<string, string>; until: number }>();
+export async function installationPermissions(app: GithubCredentials, installationId: string, fetchImpl: typeof fetch = fetch): Promise<Record<string, string>> {
+  const key = `${app.app_id}:${installationId}`;
+  const cached = permissionCache.get(key);
+  if (cached && cached.until > Date.now()) return cached.permissions;
+  const res = await fetchImpl(`${API}/app/installations/${installationId}`, {
+    headers: { authorization: `Bearer ${appJwt(app)}`, accept: "application/vnd.github+json", "user-agent": "iflink" },
+  });
+  if (!res.ok) fail(502, "github_error", `GitHub 返回 HTTP ${res.status}`);
+  const permissions = (((await res.json()) as any).permissions ?? {}) as Record<string, string>;
+  permissionCache.set(key, { permissions, until: Date.now() + 10 * 60_000 });
+  return permissions;
+}
+
 /** GET a GitHub API path with a token; GitHub's 404 stays a 404. */
 export async function gh(path: string, token: string, fetchImpl: typeof fetch = fetch): Promise<any> {
   const res = await fetchImpl(`${API}${path}`, {

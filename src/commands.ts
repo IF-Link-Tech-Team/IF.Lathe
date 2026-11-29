@@ -9,15 +9,16 @@
  *                              (anywhere) a manual run; NAME must be one of the
  *                              pipeline's `inputs`
  *
- * Who may: people with write access to the repository; /rerun also the PR's
- * own author (a first-time contributor's fork still needs ci-approved). A
- * pipeline that gets secrets or deploys (`secrets`, `environment`) runs by
- * /run only for the GitHub logins in its `run_by`, only from its own branch
- * or a commit on it. Each comment is acted on once. Started runs show who
+ * Who may: members of the organization that owns the repository (when the
+ * App may read its members) and anyone with write access; /rerun also the
+ * PR's own author (a first-time contributor's fork still needs ci-approved).
+ * A pipeline that gets secrets or deploys (`secrets`, `environment`) runs by
+ * /run only for the logins in its `run_by` (`@org`: every member of the
+ * organization), only from its own branch or a commit on it. Each comment is acted on once. Started runs show who
  * asked in their check run; anything else is answered by a reply when the App
  * may comment, else by a neutral `rerun` / `run` check run saying why.
  */
-import { gh, installationToken, prMayRun, upsertCheckRun, type GithubCredentials, type OpenPullRequest } from "./github.ts";
+import { gh, installationPermissions, installationToken, prMayRun, upsertCheckRun, type GithubCredentials, type OpenPullRequest } from "./github.ts";
 import type { PipelineConfig } from "./ci.ts";
 import { setState } from "./health.ts";
 import { nowIso, type DB } from "./util.ts";
@@ -139,6 +140,29 @@ export async function handleCommands(db: DB, target: CommandTarget): Promise<{ c
     return WRITERS.has(permissions.get(login)!);
   }
 
+  // Organization membership, through the App's Members read permission:
+  // GitHub hides private members (most of them) from everyone else, and the
+  // comment's author_association shows them as CONTRIBUTOR.
+  const owner = target.repo.split("/")[0];
+  const members = new Map<string, boolean>();
+  let canSeeMembers: boolean | null = null;
+  async function isMember(comment: any): Promise<boolean> {
+    const login = String(comment.user?.login ?? "");
+    if (canSeeMembers === null) {
+      canSeeMembers = await installationPermissions(target.github.app, target.github.installationId, fetchImpl).then((p) => Boolean(p.members), () => false);
+    }
+    if (!canSeeMembers) return false;
+    if (!members.has(login)) {
+      const res = await fetchImpl(`https://api.github.com/orgs/${encodeURIComponent(owner)}/members/${encodeURIComponent(login)}`, {
+        headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "user-agent": "iflink" },
+        redirect: "manual",
+      }).catch(() => null);
+      members.set(login, res?.status === 204);
+    }
+    return members.get(login)!;
+  }
+  const mayCommand = async (comment: any) => (await isMember(comment)) || (await canWrite(comment));
+
   const done: { comment: string; outcome: string }[] = [];
   for (const comment of comments) {
     const rerun = parseRerun(comment.body);
@@ -161,8 +185,8 @@ export async function handleCommands(db: DB, target: CommandTarget): Promise<{ c
       const unknown = (names ?? []).filter((n) => !target.checks.includes(n));
       if (!prMayRun(pr!)) {
         outcome = "这个 PR 来自首次贡献者的 fork，要先由维护者加上 ci-approved 标签";
-      } else if (author !== pr!.author && !(await canWrite(comment))) {
-        outcome = `@${author} 对仓库没有写权限，也不是这个 PR 的作者，不能重跑`;
+      } else if (author !== pr!.author && !(await mayCommand(comment))) {
+        outcome = `@${author} 不是组织成员，对仓库也没有写权限，也不是这个 PR 的作者，不能重跑`;
       } else if (unknown.length) {
         outcome = `没有这些检查：${unknown.join(", ")}（可选：${target.checks.join(", ")}）`;
       } else {
@@ -191,14 +215,18 @@ export async function handleCommands(db: DB, target: CommandTarget): Promise<{ c
     const short = (p: CommandPipeline) => p.name.slice(p.name.indexOf("/") + 1);
     const pipeline = target.pipelines.find((p) => p.name === cmd.pipeline || short(p) === cmd.pipeline || p.status === cmd.pipeline);
     if (!pipeline) return { outcome: `没有流水线 ${cmd.pipeline}（可选：${target.pipelines.map(short).join(", ")}）`, started: false };
-    if (!(await canWrite(comment))) return { outcome: `@${author} 对仓库没有写权限，不能手动运行`, started: false };
+    if (!(await mayCommand(comment))) return { outcome: `@${author} 不是组织成员，对仓库也没有写权限，不能手动运行`, started: false };
     const guarded = guardedPipeline(pipeline.config);
     const allowed = (pipeline.config.run_by ?? []).map((u) => u.toLowerCase());
-    if ((guarded || allowed.length) && !allowed.includes(author.toLowerCase())) {
+    const byOrg = allowed.includes("@org");
+    if ((guarded || allowed.length) && !allowed.includes(author.toLowerCase()) && !(byOrg && (await isMember(comment)))) {
+      const who = allowed.map((u) => (u === "@org" ? `${owner} 的成员` : `@${u}`)).join("、");
       return {
-        outcome: allowed.length
-          ? `${pipeline.name} 只允许 ${allowed.map((u) => `@${u}`).join("、")} 手动运行`
-          : `${pipeline.name} 会用到凭据或部署，还没有配置 run_by，只能在控制台手动运行`,
+        outcome: !allowed.length
+          ? `${pipeline.name} 会用到凭据或部署，还没有配置 run_by，只能在控制台手动运行`
+          : byOrg && canSeeMembers === false
+            ? `${pipeline.name} 允许 ${who} 手动运行，但 App 还没有读组织成员的权限（Members 只读），现在认不出成员`
+            : `${pipeline.name} 只允许 ${who} 手动运行`,
         started: false,
       };
     }

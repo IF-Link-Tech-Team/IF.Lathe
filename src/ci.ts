@@ -243,8 +243,10 @@ export interface PipelineConfig {
    */
   secrets?: Record<string, string>;
   /**
-   * GitHub logins that may start it with a /run comment. Required for a
-   * pipeline that gets secrets or deploys; without it only the console can.
+   * Who may start it with a /run comment: GitHub logins, or `@org` for every
+   * member of the organization that owns the repository (the App needs the
+   * Members read permission). Required for a pipeline that gets secrets or
+   * deploys; without it only the console can.
    */
   run_by?: string[];
 }
@@ -323,7 +325,7 @@ export function parsePipelineConfig(raw: unknown): { config: PipelineConfig; sou
             }
           : undefined,
       secrets: parseSecretsMap(value.secrets),
-      run_by: Array.isArray(value.run_by) ? value.run_by.map(String).filter((u: string) => /^[A-Za-z0-9-]{1,39}$/.test(u)) : undefined,
+      run_by: Array.isArray(value.run_by) ? value.run_by.map(String).filter((u: string) => u === "@org" || /^[A-Za-z0-9-]{1,39}$/.test(u)) : undefined,
     },
     source: parsed.length > 0 ? "config" : "auto",
   };
