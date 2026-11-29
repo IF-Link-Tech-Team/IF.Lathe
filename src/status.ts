@@ -167,7 +167,8 @@ function checkRunBody(db: DB, run: any, name: string, detailsUrl: string | undef
 
 function runHeader(run: any): string {
   const where = run.trigger === "pull_request" ? `PR ${String(run.ref).replace(/^refs\/pull\/(\d+)\/.*$/, "#$1")}` : run.ref || "默认分支";
-  const by = String(run.created_by ?? "").startsWith("rerun:") ? ` · @${String(run.created_by).slice(6)} 的 /rerun` : "";
+  const asked = /^(rerun|run):(.+)$/.exec(String(run.created_by ?? ""));
+  const by = asked ? ` · @${asked[2]} 的 /${asked[1]}` : "";
   return `${hooks.name} · ${run.trigger} · ${where}${by} · \`${String(run.commit_sha).slice(0, 7)}\` · 运行 \`${run.id}\``;
 }
 

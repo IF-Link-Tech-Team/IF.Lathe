@@ -15,7 +15,7 @@ import { parseSchedule } from "../src/cron.ts";
 import { hooks } from "../src/hooks.ts";
 import { claimAndReport } from "../src/protocol.ts";
 import { ciHealth, setState } from "../src/health.ts";
-import { handleReruns, parseRerun } from "../src/rerun.ts";
+import { handleCommands, parseRerun, parseRun } from "../src/commands.ts";
 import { createLatheServer } from "../src/server.ts";
 import { ensureProject, listSecrets, openLathe, resolveSecret, seal, setGithubApp, setSecret, unseal } from "../src/standalone.ts";
 
@@ -238,72 +238,133 @@ test("health: a stale watcher, a silent runner and an old queued job fail; a sle
   db.prepare("UPDATE ci_jobs SET status = 'cancelled' WHERE status = 'queued'").run();
 });
 
-test("/rerun: maintainers and the PR author rerun checks once per comment; everyone else gets a neutral note", async () => {
+test("comment commands: /rerun and /run follow write access, run_by and the pipeline's branch; each comment once", async () => {
   assert.equal(parseRerun("/rerun"), null);
   assert.deepEqual(parseRerun("  /rerun check, ios\nthanks"), ["check", "ios"]);
   assert.equal(parseRerun("/RERUN all"), null);
   assert.equal(parseRerun("please /rerun"), undefined);
   assert.equal(parseRerun("/rerunning"), undefined);
+  assert.deepEqual(parseRun("/run deploy ref=main RELEASE_SHA=abc"), { pipeline: "deploy", ref: "main", inputs: { RELEASE_SHA: "abc" } });
+  assert.deepEqual(parseRun("/run app/check"), { pipeline: "app/check", ref: undefined, inputs: {} });
+  assert.match((parseRun("/run") as any).error, /用法/);
+  assert.match((parseRun("/run deploy oops") as any).error, /名=值/);
+  assert.equal(parseRun("/running"), undefined);
 
   const project = ensureProject(db);
   const app = hooks.githubApp(db, project.workspace_id)!;
-  const head = "a".repeat(40);
+  const MAIN = "a".repeat(40);
+  const FEATURE = "c".repeat(40);
+  const OLD = "d".repeat(40);
+  const STRAY = "e".repeat(40);
   const pulls = [
-    { number: 5, head, fork: false, association: "CONTRIBUTOR", labels: [], author: "alice" },
+    { number: 5, head: "f".repeat(40), fork: false, association: "CONTRIBUTOR", labels: [], author: "alice" },
     { number: 6, head: "b".repeat(40), fork: true, association: "FIRST_TIME_CONTRIBUTOR", labels: [], author: "newbie" },
   ];
+  const permission: Record<string, string> = { owner: "admin", alice: "read", mallory: "read", dev: "write", deployer: "write" };
   let comments: any[] = [];
   const checkRuns: any[] = [];
   const fakeGithub = (async (url: string, init: any = {}) => {
-    if (url.endsWith("/access_tokens")) return Response.json({ token: "ghs_rerun", expires_at: new Date(Date.now() + 3_600_000).toISOString() }, { status: 201 });
-    if (url.includes("/issues/comments")) return Response.json(comments);
-    if (url.includes("/check-runs")) {
+    const path = url.replace("https://api.github.com/repos/acme/app", "");
+    if (url.endsWith("/access_tokens")) return Response.json({ token: "ghs_cmd", expires_at: new Date(Date.now() + 3_600_000).toISOString() }, { status: 201 });
+    if (path.startsWith("/issues/comments")) return Response.json(comments);
+    if (/^\/issues\/\d+\/comments$/.test(path)) return Response.json({ message: "Resource not accessible by integration" }, { status: 403 });
+    const who = /^\/collaborators\/([^/]+)\/permission$/.exec(path);
+    if (who) return Response.json({ permission: permission[who[1]] ?? "none" });
+    if (path === "/branches/main") return Response.json({ commit: { sha: MAIN } });
+    if (path === "/branches/feature") return Response.json({ commit: { sha: FEATURE } });
+    if (path.startsWith("/branches/")) return Response.json({ message: "Branch not found" }, { status: 404 });
+    if (path === `/commits/${OLD}` || path === `/commits/${STRAY}`) return Response.json({ sha: path.slice(9) });
+    if (path === `/compare/${OLD}...main`) return Response.json({ status: "ahead" });
+    if (path === `/compare/${STRAY}...main`) return Response.json({ status: "diverged" });
+    if (path === "") return Response.json({ default_branch: "main" });
+    if (path === "/commits/main") return Response.json({ sha: MAIN });
+    if (path.startsWith("/commits/")) return Response.json({ message: "No commit found" }, { status: 422 });
+    if (path === "/check-runs") {
       checkRuns.push(JSON.parse(init.body));
       return Response.json({ id: 1 }, { status: 201 });
     }
     return Response.json({ message: "unexpected " + url }, { status: 404 });
   }) as typeof fetch;
-  const started: { pr: number; names: string[] | null; by: string }[] = [];
+  const reruns: any[] = [];
+  const runs: any[] = [];
   const target = {
     github: app,
     repo: "acme/app",
     pulls,
     checks: ["check", "ios"],
-    fetchImpl: fakeGithub,
-    start: (pr: any, names: string[] | null, by: string) => {
-      started.push({ pr: pr.number, names, by });
+    rerun: (pr: any, names: string[] | null, by: string) => {
+      reruns.push({ pr: pr.number, names, by });
       return names ?? ["check", "ios"];
     },
+    pipelines: [
+      { id: "p1", name: "app/check", status: "check", config: { steps: [], branch: "main" } },
+      { id: "p2", name: "app/deploy", status: "deploy", config: { steps: [], branch: "main", secrets: { KEY: "APP__KEY" }, inputs: ["RELEASE_SHA"], run_by: ["deployer"] } },
+      { id: "p3", name: "app/release", status: "release", config: { steps: [], branch: "main", environment: { name: "production" } } },
+    ] as any[],
+    run: (pipeline: any, input: any, by: string) => {
+      runs.push({ pipeline: pipeline.name, ...input, by });
+      return `run_${runs.length}`;
+    },
+    fetchImpl: fakeGithub,
   };
-  const comment = (id: number, login: string, association: string, issue: number, body: string, type = "User") => ({
-    id, body, author_association: association, user: { login, type }, issue_url: `https://api.github.com/repos/acme/app/issues/${issue}`,
-    html_url: `https://github.com/acme/app/pull/${issue}#issuecomment-${id}`, created_at: new Date().toISOString(), updated_at: new Date().toISOString(),
+  let next = 1;
+  const comment = (login: string, issue: number, body: string, extra: any = {}) => ({
+    id: next++, body, author_association: "NONE", user: { login, type: "User" }, issue_url: `https://api.github.com/repos/acme/app/issues/${issue}`,
+    html_url: `https://github.com/acme/app/issues/${issue}#c`, created_at: new Date().toISOString(), updated_at: new Date().toISOString(), ...extra,
   });
 
   // The first pass only sets the starting point.
-  comments = [comment(1, "owner", "OWNER", 5, "/rerun")];
-  assert.deepEqual(await handleReruns(db, target), []);
-  assert.equal(started.length, 0);
+  comments = [comment("owner", 5, "/rerun")];
+  assert.deepEqual(await handleCommands(db, target), []);
 
   comments = [
-    comment(1, "owner", "OWNER", 5, "/rerun"),
-    comment(2, "alice", "CONTRIBUTOR", 5, "/rerun ios"),
-    comment(3, "mallory", "NONE", 5, "/rerun"),
-    comment(4, "owner", "MEMBER", 5, "/rerun nope"),
-    comment(5, "owner", "OWNER", 99, "/rerun"),
-    comment(6, "dependabot[bot]", "NONE", 5, "/rerun", "Bot"),
-    comment(7, "owner", "OWNER", 6, "/rerun"),
-    comment(8, "owner", "OWNER", 5, "LGTM"),
+    comment("owner", 5, "/rerun"),
+    comment("alice", 5, "/rerun ios"),
+    comment("mallory", 5, "/rerun"),
+    comment("owner", 5, "/rerun nope"),
+    comment("owner", 99, "/rerun"),
+    comment("dependabot[bot]", 5, "/rerun", { user: { login: "dependabot[bot]", type: "Bot" } }),
+    comment("owner", 6, "/rerun"),
+    comment("owner", 5, "LGTM"),
+    comment("dev", 12, "/run check ref=feature"),
+    comment("mallory", 12, "/run check"),
+    comment("dev", 12, "/run app/deploy"),
+    comment("deployer", 12, "/run deploy RELEASE_SHA=abc1234"),
+    comment("deployer", 12, "/run deploy NOPE=1"),
+    comment("deployer", 12, "/run deploy ref=feature"),
+    comment("deployer", 12, `/run deploy ref=${OLD}`),
+    comment("deployer", 12, `/run deploy ref=${STRAY}`),
+    comment("owner", 12, "/run release"),
+    comment("dev", 12, "/run check ref=no-such-thing"),
+    comment("dev", 12, "/run nothing"),
   ];
-  const outcomes = await handleReruns(db, target);
-  assert.deepEqual(started, [{ pr: 5, names: null, by: "owner" }, { pr: 5, names: ["ios"], by: "alice" }]);
-  assert.deepEqual(outcomes.map((o) => o.comment), ["1", "2", "3", "4", "7"]);
-  assert.match(outcomes[2].outcome, /mallory 不是仓库成员/);
-  assert.match(outcomes[3].outcome, /没有这些检查：nope/);
-  assert.match(outcomes[4].outcome, /ci-approved/);
-  assert.deepEqual(checkRuns.map((c) => [c.name, c.conclusion, c.head_sha.slice(0, 1)]), [["rerun", "neutral", "a"], ["rerun", "neutral", "a"], ["rerun", "neutral", "b"]]);
+  const outcomes = await handleCommands(db, target);
+  const said = (i: number) => outcomes[i].outcome;
+  assert.deepEqual(reruns, [{ pr: 5, names: null, by: "owner" }, { pr: 5, names: ["ios"], by: "alice" }]);
+  assert.match(said(2), /mallory 对仓库没有写权限/);
+  assert.match(said(3), /没有这些检查：nope/);
+  assert.match(said(4), /ci-approved/);
+  assert.deepEqual(runs, [
+    { pipeline: "app/check", ref: "refs/heads/feature", commit: FEATURE, inputs: {}, by: "dev" },
+    { pipeline: "app/deploy", ref: "refs/heads/main", commit: MAIN, inputs: { RELEASE_SHA: "abc1234" }, by: "deployer" },
+    { pipeline: "app/deploy", ref: "refs/heads/main", commit: OLD, inputs: {}, by: "deployer" },
+  ]);
+  assert.match(said(5), /已开始 app\/check @ ccccccc/);
+  assert.match(said(6), /mallory 对仓库没有写权限，不能手动运行/);
+  assert.match(said(7), /只允许 @deployer 手动运行/);
+  assert.match(said(9), /没有这些输入：NOPE（可用：RELEASE_SHA）/);
+  assert.match(said(10), /只从 main 运行/);
+  assert.match(said(12), /不在 main 上/);
+  assert.match(said(13), /还没有配置 run_by/);
+  assert.match(said(14), /找不到 no-such-thing/);
+  assert.match(said(15), /没有流水线 nothing（可选：check, deploy, release）/);
+  // Replies are refused (no comment permission): neutral check runs instead,
+  // on the PR head for /rerun and on the default branch head when no commit resolved.
+  assert.equal(checkRuns.filter((c) => c.name === "rerun").length, 3);
+  assert.ok(checkRuns.filter((c) => c.name === "run").every((c) => c.conclusion === "neutral" && c.head_sha));
+  assert.equal(checkRuns.find((c) => /找不到 no-such-thing/.test(c.output.summary)).head_sha, MAIN);
 
   // The same comments again: nothing is done twice.
-  assert.deepEqual(await handleReruns(db, target), []);
-  assert.equal(started.length, 2);
+  assert.deepEqual(await handleCommands(db, target), []);
+  assert.equal(runs.length + reruns.length, 5);
 });

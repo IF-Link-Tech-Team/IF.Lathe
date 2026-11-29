@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { parseSchedule } from "./cron.ts";
 import { AUDIT_SCHEMA } from "./audit.ts";
 import { STATE_SCHEMA } from "./health.ts";
-import { RERUN_SCHEMA } from "./rerun.ts";
+import { COMMANDS_SCHEMA } from "./commands.ts";
 import { hooks } from "./hooks.ts";
 import { assert, fail, id, nowIso, type DB } from "./util.ts";
 
@@ -61,7 +61,7 @@ export function migrateCi(db: DB): void {
   db.exec(CI_SCHEMA);
   db.exec(AUDIT_SCHEMA);
   db.exec(STATE_SCHEMA);
-  db.exec(RERUN_SCHEMA);
+  db.exec(COMMANDS_SCHEMA);
   for (const [table, column, ddl] of CI_COLUMN_MIGRATIONS) {
     const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
     if (cols.length > 0 && !cols.some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
@@ -242,6 +242,11 @@ export interface PipelineConfig {
    * claims a trusted run (see trustedRun) and never stored with the run.
    */
   secrets?: Record<string, string>;
+  /**
+   * GitHub logins that may start it with a /run comment. Required for a
+   * pipeline that gets secrets or deploys; without it only the console can.
+   */
+  run_by?: string[];
 }
 
 export type PipelineEvent = "push" | "pull_request";
@@ -318,6 +323,7 @@ export function parsePipelineConfig(raw: unknown): { config: PipelineConfig; sou
             }
           : undefined,
       secrets: parseSecretsMap(value.secrets),
+      run_by: Array.isArray(value.run_by) ? value.run_by.map(String).filter((u: string) => /^[A-Za-z0-9-]{1,39}$/.test(u)) : undefined,
     },
     source: parsed.length > 0 ? "config" : "auto",
   };

@@ -23,7 +23,7 @@ import { openPullRequests, prMayRun, repoFullName } from "./github.ts";
 import { auditedRepo, auditPullRequest, type AuditTarget } from "./audit.ts";
 import { hooks } from "./hooks.ts";
 import { setState } from "./health.ts";
-import { handleReruns } from "./rerun.ts";
+import { handleCommands } from "./commands.ts";
 import { reportRunStatus, statusContext } from "./status.ts";
 import type { DB } from "./util.ts";
 
@@ -149,6 +149,8 @@ export async function watchOnce(db: DB, options: WatchOptions): Promise<{ pipeli
   /* pull_request --------------------------------------------------------------- */
 
   const audits: AuditTarget[] = [];
+  // Each repository's open PRs and refs, for the comment commands below.
+  const prContext = new Map<string, { pulls: any[]; prRefs: Map<string, string>; group: any[] }>();
   const byRepo = new Map<string, any[]>();
   for (const pipeline of pipelines.filter((p) => pipelineEvents(p.config).includes("pull_request"))) {
     const list = byRepo.get(pipeline.repo) ?? [];
@@ -179,6 +181,7 @@ export async function watchOnce(db: DB, options: WatchOptions): Promise<{ pipeli
       continue;
     }
     const prRefs = listed as Map<string, string>;
+    prContext.set(fullName, { pulls, prRefs, group });
     const audited = auditedRepo(db, fullName);
     for (const pr of pulls) {
       if (!prMayRun(pr)) {
@@ -206,34 +209,61 @@ export async function watchOnce(db: DB, options: WatchOptions): Promise<{ pipeli
         start(pipeline, { trigger: "pull_request", ref, commit: pr.head }, `#${pr.number} @ ${pr.head.slice(0, 7)}`);
       }
     }
-    // /rerun comments, after the new heads above have started.
-    if (dryRun) continue;
-    const checks = [...new Set(group.map((p) => statusContext(p.name, p.config)))];
-    try {
-      await handleReruns(db, {
-        github,
-        repo: fullName,
-        pulls,
-        checks,
-        log,
-        start: (pr, names, by) => {
-          const ref = prRefs.has(`refs/pull/${pr.number}/merge`) ? `refs/pull/${pr.number}/merge` : `refs/pull/${pr.number}/head`;
-          const started: string[] = [];
-          for (const pipeline of group) {
-            const name = statusContext(pipeline.name, pipeline.config);
-            if (names && !names.includes(name)) continue;
-            const busy = db
-              .prepare("SELECT 1 FROM ci_runs WHERE pipeline_id = ? AND trigger = 'pull_request' AND ref LIKE ? AND commit_sha = ? AND status IN ('queued', 'running')")
-              .get(pipeline.id, `refs/pull/${pr.number}/%`, pr.head);
-            if (busy) continue;
-            const label = `#${pr.number} @ ${pr.head.slice(0, 7)} (/rerun by @${by})`;
-            if (start(pipeline, { trigger: "pull_request", ref, commit: pr.head }, label, { createdBy: `rerun:${by}`, force: true })) started.push(name);
-          }
-          return started;
-        },
-      });
-    } catch (err) {
-      warn(`[ci-watch] /rerun ${fullName}: ${err instanceof Error ? err.message : err}`);
+  }
+
+  /* comment commands (/rerun, /run) -------------------------------------------- */
+
+  // After the new heads above have started. One read of new comments per
+  // repository that has a GitHub App.
+  if (!dryRun) {
+    const repos = new Map<string, any[]>();
+    for (const pipeline of pipelines) {
+      const name = repoFullName(pipeline.repo);
+      if (name) repos.set(name, [...(repos.get(name) ?? []), pipeline]);
+    }
+    for (const [fullName, pipes] of repos) {
+      let github;
+      try {
+        github = hooks.githubApp(db, pipes[0].workspace_id);
+      } catch {
+        github = null;
+      }
+      if (!github) continue;
+      const ctx = prContext.get(fullName);
+      try {
+        await handleCommands(db, {
+          github,
+          repo: fullName,
+          pulls: ctx?.pulls ?? [],
+          checks: ctx ? [...new Set(ctx.group.map((p) => statusContext(p.name, p.config)))] : [],
+          rerun: (pr, names, by) => {
+            if (!ctx) return [];
+            const ref = ctx.prRefs.has(`refs/pull/${pr.number}/merge`) ? `refs/pull/${pr.number}/merge` : `refs/pull/${pr.number}/head`;
+            const started: string[] = [];
+            for (const pipeline of ctx.group) {
+              const name = statusContext(pipeline.name, pipeline.config);
+              if (names && !names.includes(name)) continue;
+              const busy = db
+                .prepare("SELECT 1 FROM ci_runs WHERE pipeline_id = ? AND trigger = 'pull_request' AND ref LIKE ? AND commit_sha = ? AND status IN ('queued', 'running')")
+                .get(pipeline.id, `refs/pull/${pr.number}/%`, pr.head);
+              if (busy) continue;
+              const label = `#${pr.number} @ ${pr.head.slice(0, 7)} (/rerun by @${by})`;
+              if (start(pipeline, { trigger: "pull_request", ref, commit: pr.head }, label, { createdBy: `rerun:${by}`, force: true })) started.push(name);
+            }
+            return started;
+          },
+          pipelines: pipes.map((p) => ({ id: p.id, name: p.name, status: statusContext(p.name, p.config), config: p.config })),
+          run: (pipeline, input, by) => {
+            const run = startRun(db, pipeline.id, { trigger: "manual", ref: input.ref, commit: input.commit, inputs: input.inputs, createdBy: `run:${by}` });
+            log(`[ci-watch] started ${pipeline.name} @ ${input.commit.slice(0, 7)} (/run by @${by}) → ${run.run_id}`);
+            startedRuns.push(run.run_id);
+            return run.run_id;
+          },
+          log,
+        });
+      } catch (err) {
+        warn(`[ci-watch] commands ${fullName}: ${err instanceof Error ? err.message : err}`);
+      }
     }
   }
 

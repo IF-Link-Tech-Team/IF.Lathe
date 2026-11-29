@@ -48,6 +48,7 @@ export function pipelinesFromDoc(doc: PipelineDoc, url = docRepoUrl(doc)): { nam
       schedule: p.schedule,
       code_scanning: p.code_scanning,
       environment: p.environment,
+      run_by: p.run_by,
     },
   }));
 }
