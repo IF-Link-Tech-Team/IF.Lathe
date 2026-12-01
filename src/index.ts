@@ -14,3 +14,4 @@ export { parseSchedule } from "./cron.ts";
 export { LatheError, type DB } from "./util.ts";
 export { ciHealth, setState, type HealthCheck, type HealthOptions } from "./health.ts";
 export { guardedPipeline, handleCommands, parseRerun, parseRun } from "./commands.ts";
+export { candidates } from "./candidates.ts";
