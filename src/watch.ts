@@ -204,9 +204,14 @@ export async function watchOnce(db: DB, options: WatchOptions): Promise<{ pipeli
       for (const pipeline of group) {
         const prefix = `refs/pull/${pr.number}/%`;
         const seen = db
-          .prepare("SELECT 1 FROM ci_runs WHERE pipeline_id = ? AND trigger = 'pull_request' AND ref LIKE ? AND commit_sha = ?")
+          .prepare("SELECT created_at FROM ci_runs WHERE pipeline_id = ? AND trigger = 'pull_request' AND ref LIKE ? AND commit_sha = ? ORDER BY created_at DESC LIMIT 1")
           .get(pipeline.id, prefix, pr.head);
-        if (seen) continue;
+        if (seen) {
+          // A /rerun is queued after the PR sweep. Pick it up next pass, even
+          // for a PR that was already open when status comments were enabled.
+          if (String(seen.created_at) >= notesSince) newActivity = true;
+          continue;
+        }
         newActivity = true;
         if (!dryRun) {
           const stale = db
