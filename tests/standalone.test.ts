@@ -452,7 +452,7 @@ test("comment desk: replies with repo-scoped facts, authorized bounded advice an
   setup("desk/check","manual","main","516");
   setup("other/private","pull_request","refs/pull/11/merge","517");
   setSecret(db,project.id,"LATHE__LLM_API_KEY","test-desk-key");
-  db.prepare("INSERT INTO lathe_repos(repo,project_id,audit,updated_at) VALUES (?,?,1,?)").run(repo,project.id,new Date().toISOString());
+  // No automatic diff-review registration is needed for an authorized question.
   const posts: string[] = [], prompts: string[] = [];
   let sequence = 9100, calls = 0;
   const comments = [["owner","/ci explain\nPRIVATE COMMENT BODY"],["reader","/ci explain"],["reader","/ci status"],["owner","/rerun check"]].map(([login,body])=>({

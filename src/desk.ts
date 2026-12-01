@@ -9,7 +9,7 @@ export function parseDesk(body: string): { mode: "help" | "status" | "explain"; 
   return match ? { mode: /^(explain|解释)$/i.test(match[1] ?? "") ? "explain" : "status", sha: match[2] } : { mode: "help" };
 }
 
-export interface DeskFact { name: string; status: string; failedStep: string; check: string }
+export interface DeskFact { projectId: string; name: string; status: string; failedStep: string; check: string }
 
 // Only configured pipelines from this repository, and only the requested commit.
 // A PR displays its own runs; manual replays of the same SHA don't replace them.
@@ -19,7 +19,7 @@ export function deskFacts(db: DB, pipelineIds: string[], sha: string, pr?: numbe
     FROM ci_runs r JOIN ci_pipelines p ON p.id=r.pipeline_id
     WHERE r.commit_sha=? AND p.id IN (SELECT value FROM json_each(?))
     AND (? IS NULL OR (r.trigger='pull_request' AND r.ref LIKE ?))
-  ) SELECT name,status,check_run_id AS "check", coalesce((
+  ) SELECT project_id AS projectId,name,status,check_run_id AS "check", coalesce((
     SELECT json_extract(s.value,'$.name') FROM ci_jobs j, json_each(j.steps_json) s
     WHERE j.run_id=latest.id AND json_extract(s.value,'$.status')='failed' LIMIT 1
   ),'') AS failedStep FROM latest WHERE n=1 ORDER BY name`).all(sha, JSON.stringify(pipelineIds), pr ?? null, `refs/pull/${pr}/%`) as unknown as DeskFact[];
