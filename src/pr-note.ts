@@ -11,11 +11,13 @@ type Receipt = { id: number; body: string; attempted?: boolean };
 export async function syncPrNote(db: DB, github: Installation, repo: string, pr: OpenPullRequest, pipelines: string[], newActivity: boolean, fetchImpl: typeof fetch = fetch) {
   const key = `pr-note:${repo}#${pr.number}`;
   const raw = db.prepare("SELECT value FROM lathe_state WHERE key=?").get(key)?.value;
-  if (!raw && !newActivity) return;
+  const root=process.env.IFLINK_CI_CANDIDATE_ROOT;
+  const project=root && !pr.fork && pipelines.length ? db.prepare("SELECT project_id FROM ci_pipelines WHERE id=?").get(pipelines[0])?.project_id : null;
+  const packages=typeof project==="string" ? candidates(db,root,{repo,sha:pr.head,project}) : [];
+  if (!raw && !newActivity && !packages.length) return;
   const previous: Receipt | undefined = raw ? JSON.parse(String(raw)) : undefined;
   const marker = "<!-- iflink-lathe-pr-status -->";
   const facts=deskFacts(db,pipelines,pr.head,pr.number);
-  const packages=facts[0] && !pr.fork ? candidates(db,process.env.IFLINK_CI_CANDIDATE_ROOT,{repo,sha:pr.head,project:facts[0].projectId}) : [];
   const body = [marker,"**IF.Link CI**",deskSummary(repo,pr.head,facts),
     ...packages.map(a=>`候选包：[${a.name}](${a.url}) · IF.Link SSO 管理员验收`),
     ...(!prMayRun(pr) ? ["等待维护者添加 `ci-approved`；不会执行这个 fork 的代码。"] : []),
