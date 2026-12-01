@@ -491,3 +491,35 @@ test("comment desk: replies with repo-scoped facts, authorized bounded advice an
   await handleCommands(db,target);
   assert.deepEqual([posts.length,prompts.length,calls],[4,1,1]);
 });
+
+test("automatic PR note: ignore inactive PRs, create once, edit the same comment for the result", async () => {
+  const {syncPrNote}=await import("../src/pr-note.ts");
+  const project=ensureProject(db);
+  const github={...hooks.githubApp(db,project.workspace_id)!,installationId:"37"};
+  const repo="acme/card";
+  const pr={number:7,head:"5".repeat(40),author:"dev",fork:true,association:"FIRST_TIMER",labels:[] as string[]};
+  const pipe=upsertPipeline(db,project.id,{name:"card/unit",repo:"https://github.com/"+repo+".git",config:{steps:[]}});
+  const writes:{method:string;body:string;url:string}[]=[];
+  const f=(async(input,init)=>{
+    const url=String(input);
+    if(url.endsWith("/access_tokens"))return Response.json({token:"fixture",expires_at:new Date(Date.now()+3600000).toISOString()});
+    if(url.endsWith("/app/installations/37"))return Response.json({permissions:{issues:"write"}});
+    if(init?.method==="POST" || init?.method==="PATCH"){
+      writes.push({method:init.method,body:JSON.parse(String(init.body)).body,url});
+      return Response.json({id:81});
+    }
+    throw Error("unexpected "+url);
+  }) as typeof fetch;
+  await syncPrNote(db,github,repo,pr,[pipe.id],false,f);
+  assert.equal(writes.length,0);
+  await syncPrNote(db,github,repo,pr,[pipe.id],true,f);
+  assert.match(writes[0].body,/ci-approved/);
+  pr.labels.push("ci-approved");
+  const run=startRun(db,pipe.id,{trigger:"pull_request",ref:"refs/pull/7/merge",commit:pr.head});
+  db.prepare("UPDATE ci_runs SET status='succeeded',check_run_id='902' WHERE id=?").run(run.run_id);
+  await syncPrNote(db,github,repo,pr,[pipe.id],false,f);
+  await syncPrNote(db,github,repo,pr,[pipe.id],false,f);
+  assert.deepEqual(writes.map(w=>w.method),["POST","PATCH"]);
+  assert.match(writes[1].url,/issues\/comments\/81$/);
+  assert.match(writes[1].body,/runs\/902.*通过/);
+});

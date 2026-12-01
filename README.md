@@ -36,6 +36,7 @@ pull request and explain failed runs.
   RELEASE_SHA=<sha>`. People with write access may run checks; a pipeline
   that gets secrets or deploys runs only for the logins in its `run_by`, and
   only from its own branch or a commit on it.
+- **PR activity.** On a new PR or head, Lathe posts one status comment and updates it as checks finish. Skips and approval waits show up there too.
 - **Ask in an issue or PR.** `/ci status` shows actual checks; `/ci explain` adds a brief read-only interpretation using the project’s existing review credential. In an issue, the default is the mainline head; use `/ci explain <sha>` for another commit. Only organization members and repository writers may request model calls.
 - **Caches for VMs.** A Maven Central cache and a Docker Hub pull-through cache
   on the runner host, so a hundred fresh VMs do not each download the same
@@ -268,6 +269,7 @@ IF.Lathe 是自托管的 GitHub CI，用来在自己的机器上替代 GitHub Ac
 - **结果回到 GitHub**：每条流水线一个 check run，带步骤表、日志末尾 60 KB 和从编译器/lint 输出解析出的注释（最多 50 条）；App 没有 Checks 权限时退回 commit status。带 `environment` 的流水线同时创建 GitHub Deployment，`code_scanning` 会上传 SARIF。
 - **`/run`**：在任意 issue 或 PR 评论 `/run deploy`、`/run check ref=feature`、`/run deploy RELEASE_SHA=<提交>` 手动运行，补上 GitHub 没有的 Run workflow 按钮。有写权限的人能跑检查；用到凭据或会部署的流水线只有 `run_by` 里的人能跑，而且只从它自己的分支（或这个分支上的提交）运行。
 - **`/rerun`**：GitHub 自带的 Re-run 按钮要靠 webhook，Lathe 改读 PR 评论：`/rerun` 在当前 head 上重跑这个 PR 的全部检查，`/rerun check ios` 只重跑这几个。仓库的 owner、成员、协作者和 PR 作者可以用；Bot 会评论受理或拒绝结果，并附上检查链接。
+- **PR 状态评论**：有新 PR 或新提交时，Bot 主动发一条状态评论，之后更新同一条。
 - **CI 问答**：在 PR 评论 `/ci status` 看本次提交，或 `/ci explain` 让 DeepSeek 解读。Issue 默认查询默认分支；可指定 `/ci explain <SHA>`。模型只收到检查名称、状态和失败步骤，不会执行命令。
 - **LLM 审查**：开启审查的仓库，每个新的 PR head 会得到一个 “AI review” check：摘要、风险等级和标在改动行上的发现（bug、安全、测试、依赖更新）。结论恒为 `neutral`，不会阻塞合并。失败的运行会在 check 里追加“可能原因 / 修复建议”。兼容任何 OpenAI 格式的 API，默认使用 DeepSeek。
 - **VM 用的缓存**：runner 主机上有 Maven Central 缓存和 Docker Hub 拉取缓存。

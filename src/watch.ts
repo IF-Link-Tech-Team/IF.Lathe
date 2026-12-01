@@ -23,6 +23,7 @@ import { openPullRequests, prMayRun, repoFullName } from "./github.ts";
 import { auditedRepo, auditPullRequest, type AuditTarget } from "./audit.ts";
 import { hooks } from "./hooks.ts";
 import { setState } from "./health.ts";
+import { syncPrNote } from "./pr-note.ts";
 import { handleCommands } from "./commands.ts";
 import { reportRunStatus, statusContext } from "./status.ts";
 import type { DB } from "./util.ts";
@@ -148,6 +149,9 @@ export async function watchOnce(db: DB, options: WatchOptions): Promise<{ pipeli
 
   /* pull_request --------------------------------------------------------------- */
 
+  // Leave dormant historical PRs alone on rollout. Track new PRs and new heads.
+  const notesSince = String(db.prepare("SELECT value FROM lathe_state WHERE key='pr_notes_since'").get()?.value ?? new Date().toISOString());
+  if (!dryRun) db.prepare("INSERT OR IGNORE INTO lathe_state (key,value,updated_at) VALUES ('pr_notes_since',?,?)").run(notesSince,notesSince);
   const audits: AuditTarget[] = [];
   // Each repository's open PRs and refs, for the comment commands below.
   const prContext = new Map<string, { pulls: any[]; prRefs: Map<string, string>; group: any[] }>();
@@ -184,8 +188,14 @@ export async function watchOnce(db: DB, options: WatchOptions): Promise<{ pipeli
     prContext.set(fullName, { pulls, prRefs, group });
     const audited = auditedRepo(db, fullName);
     for (const pr of pulls) {
+      let newActivity = Date.parse(pr.createdAt ?? "") >= Date.parse(notesSince);
+      const updateNote = async () => {
+        if (!dryRun) try { await syncPrNote(db,github!,fullName,pr,group.map(p=>p.id),newActivity); }
+        catch (error) { warn(`[ci-watch] PR comment ${fullName}#${pr.number}: ${error instanceof Error ? error.message : error}`); }
+      };
       if (!prMayRun(pr)) {
         log(`[ci-watch] ${fullName}#${pr.number}: first-time contributor's fork, waiting for the ci-approved label`);
+        await updateNote();
         continue;
       }
       if (audited) audits.push({ repo: fullName, pr: pr.number, head: pr.head, workspaceId: group[0].workspace_id });
@@ -197,6 +207,7 @@ export async function watchOnce(db: DB, options: WatchOptions): Promise<{ pipeli
           .prepare("SELECT 1 FROM ci_runs WHERE pipeline_id = ? AND trigger = 'pull_request' AND ref LIKE ? AND commit_sha = ?")
           .get(pipeline.id, prefix, pr.head);
         if (seen) continue;
+        newActivity = true;
         if (!dryRun) {
           const stale = db
             .prepare("SELECT r.id FROM ci_runs r WHERE r.pipeline_id = ? AND r.trigger = 'pull_request' AND r.ref LIKE ? AND r.status = 'queued'")
@@ -208,6 +219,7 @@ export async function watchOnce(db: DB, options: WatchOptions): Promise<{ pipeli
         }
         start(pipeline, { trigger: "pull_request", ref, commit: pr.head }, `#${pr.number} @ ${pr.head.slice(0, 7)}`);
       }
+      await updateNote();
     }
   }
 

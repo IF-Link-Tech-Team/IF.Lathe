@@ -156,6 +156,7 @@ export async function appInstallations(app: GithubCredentials, fetchImpl: typeof
 
 /** Open pull requests of a repo: number and head commit. */
 export interface OpenPullRequest {
+  createdAt?: string;
   number: number;
   head: string;
   /** The head branch lives in another repository (a fork). */
@@ -175,6 +176,7 @@ export async function openPullRequests(app: GithubCredentials, installationId: s
     for (const pr of batch) {
       pulls.push({
         number: Number(pr.number),
+        createdAt: String(pr.created_at ?? ""),
         head: String(pr.head?.sha ?? ""),
         fork: (pr.head?.repo?.full_name ?? "") !== (pr.base?.repo?.full_name ?? repo),
         association: String(pr.author_association ?? "NONE"),
