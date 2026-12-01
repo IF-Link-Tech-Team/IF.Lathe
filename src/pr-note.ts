@@ -1,3 +1,4 @@
+import { candidates } from "./candidates.ts";
 import { deskFacts, deskSummary } from "./desk.ts";
 import { installationPermissions, installationToken, prMayRun, type GithubCredentials, type OpenPullRequest } from "./github.ts";
 import { setState } from "./health.ts";
@@ -13,7 +14,10 @@ export async function syncPrNote(db: DB, github: Installation, repo: string, pr:
   if (!raw && !newActivity) return;
   const previous: Receipt | undefined = raw ? JSON.parse(String(raw)) : undefined;
   const marker = "<!-- iflink-lathe-pr-status -->";
-  const body = [marker,"**IF.Link CI**",deskSummary(repo,pr.head,deskFacts(db,pipelines,pr.head,pr.number)),
+  const facts=deskFacts(db,pipelines,pr.head,pr.number);
+  const packages=facts[0] && !pr.fork ? candidates(db,process.env.IFLINK_CI_CANDIDATE_ROOT,{repo,sha:pr.head,project:facts[0].projectId}) : [];
+  const body = [marker,"**IF.Link CI**",deskSummary(repo,pr.head,facts),
+    ...packages.map(a=>`候选包：[${a.name}](${a.url}) · IF.Link SSO 管理员验收`),
     ...(!prMayRun(pr) ? ["等待维护者添加 `ci-approved`；不会执行这个 fork 的代码。"] : []),
     "评论 `/ci explain` 可解读本次检查。"].join("\n\n");
   if (previous?.body === body && previous.id) return;
