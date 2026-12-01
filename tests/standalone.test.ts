@@ -503,7 +503,8 @@ test("automatic PR note: ignore inactive PRs, create once, edit the same comment
   const f=(async(input,init)=>{
     const url=String(input);
     if(url.endsWith("/access_tokens"))return Response.json({token:"fixture",expires_at:new Date(Date.now()+3600000).toISOString()});
-    if(url.endsWith("/app/installations/37"))return Response.json({permissions:{issues:"write"}});
+    if(url.endsWith("/app/installations/37"))return Response.json({permissions:{issues:"write",pull_requests:"write"}});
+    if(url.endsWith("/app/installations/36"))return Response.json({permissions:{issues:"write",pull_requests:"read"}});
     if(init?.method==="POST" || init?.method==="PATCH"){
       writes.push({method:init.method,body:JSON.parse(String(init.body)).body,url});
       return Response.json({id:81});
@@ -512,7 +513,9 @@ test("automatic PR note: ignore inactive PRs, create once, edit the same comment
   }) as typeof fetch;
   await syncPrNote(db,github,repo,pr,[pipe.id],false,f);
   assert.equal(writes.length,0);
-  await syncPrNote(db,github,repo,pr,[pipe.id],true,f);
+  await syncPrNote(db,{...github,installationId:"36"},repo,pr,[pipe.id],true,f);
+  assert.equal(writes.length,0);
+  await syncPrNote(db,github,repo,pr,[pipe.id],false,f);
   assert.match(writes[0].body,/ci-approved/);
   pr.labels.push("ci-approved");
   const run=startRun(db,pipe.id,{trigger:"pull_request",ref:"refs/pull/7/merge",commit:pr.head});

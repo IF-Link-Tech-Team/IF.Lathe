@@ -4,7 +4,7 @@ import { setState } from "./health.ts";
 import type { DB } from "./util.ts";
 
 type Installation = {app: GithubCredentials; installationId: string};
-type Receipt = { id: number; body: string };
+type Receipt = { id: number; body: string; attempted?: boolean };
 
 // One conversation note per active PR, edited only when the visible status changes.
 export async function syncPrNote(db: DB, github: Installation, repo: string, pr: OpenPullRequest, pipelines: string[], newActivity: boolean, fetchImpl: typeof fetch = fetch) {
@@ -18,13 +18,17 @@ export async function syncPrNote(db: DB, github: Installation, repo: string, pr:
     "评论 `/ci explain` 可解读本次检查。"].join("\n\n");
   if (previous?.body === body && previous.id) return;
   const permission = await installationPermissions(github.app, github.installationId, fetchImpl);
-  if (permission.issues !== "write" && permission.pull_requests !== "write") return;
+  if (permission.pull_requests !== "write") {
+    // Retain the request without repeatedly attempting a forbidden POST.
+    if (!previous) setState(db,key,JSON.stringify({id:0,body:""}));
+    return;
+  }
   const token = await installationToken(github.app,github.installationId,fetchImpl);
   const headers = {authorization:`Bearer ${token}`,accept:"application/vnd.github+json","content-type":"application/json","user-agent":"iflink"};
   const base = `https://api.github.com/repos/${repo}/issues`;
   let id = previous?.id ?? 0;
   // If the previous POST lost its response, recover the App's own comment.
-  if (previous && !id) {
+  if (previous?.attempted && !id) {
     for (let page=1;;page++) {
       const res = await fetchImpl(`${base}/${pr.number}/comments?per_page=100&page=${page}`,{headers});
       if (!res.ok) throw Error(`read PR comments: HTTP ${res.status}`);
@@ -33,7 +37,7 @@ export async function syncPrNote(db: DB, github: Installation, repo: string, pr:
       if(id || rows.length<100) break;
     }
   }
-  if (!id) setState(db,key,JSON.stringify({id:0,body:""}));
+  if (!id) setState(db,key,JSON.stringify({id:0,body:"",attempted:true}));
   const res = await fetchImpl(id ? `${base}/comments/${id}` : `${base}/${pr.number}/comments`,{method:id?"PATCH":"POST",headers,body:JSON.stringify({body})});
   if (id && res.status===404) setState(db,key,JSON.stringify({id:0,body:""}));
   if (!res.ok) throw Error(`write PR comment: HTTP ${res.status}`);

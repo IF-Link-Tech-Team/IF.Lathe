@@ -147,8 +147,8 @@ to the runner account with an SSH alias `gh-<name>`.
 |---|---|---|
 | Contents | read | heads of branches |
 | Metadata | read | required |
-| Pull requests | read | open pull requests, their files for review, `/rerun` comments |
-| Issues | read & write | reply to commands on issue and PR conversation threads |
+| Pull requests | read; write for PR conversation replies | open PRs, review files, respond to commands and update the PR status comment |
+| Issues | read & write | reply to commands on issue threads |
 | Checks | read & write | check runs, AI review |
 | Commit statuses | read & write | fallback when Checks is not granted |
 | Deployments | read & write | `environment` pipelines |
