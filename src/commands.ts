@@ -14,12 +14,14 @@
  * PR's own author (a first-time contributor's fork still needs ci-approved).
  * A pipeline that gets secrets or deploys (`secrets`, `environment`) runs by
  * /run only for the logins in its `run_by` (`@org`: every member of the
- * organization), only from its own branch or a commit on it. Each comment is acted on once. Started runs show who
+ * organization), only from its own branch or a commit on it. Each comment is acted on once. Replies confirm accepted commands; started runs also show who
  * asked in their check run; anything else is answered by a reply when the App
  * may comment, else by a neutral `rerun` / `run` check run saying why.
  */
 import { gh, installationPermissions, installationToken, prMayRun, upsertCheckRun, type GithubCredentials, type OpenPullRequest } from "./github.ts";
 import type { PipelineConfig } from "./ci.ts";
+import { DESK_HELP, deskFacts, deskSummary, parseDesk } from "./desk.ts";
+import { explainComment } from "./audit.ts";
 import { setState } from "./health.ts";
 import { nowIso, type DB } from "./util.ts";
 
@@ -91,6 +93,7 @@ export interface CommandTarget {
   /** Starts a manual run; returns its id. */
   run(pipeline: CommandPipeline, input: { ref: string; commit: string; inputs: Record<string, string> }, requestedBy: string): string;
   fetchImpl?: typeof fetch;
+  llmFetch?: typeof fetch;
   log?: (line: string) => void;
 }
 
@@ -167,20 +170,47 @@ export async function handleCommands(db: DB, target: CommandTarget): Promise<{ c
   for (const comment of comments) {
     const rerun = parseRerun(comment.body);
     const run = rerun === undefined ? parseRun(comment.body) : undefined;
-    if (rerun === undefined && run === undefined) continue;
+    const desk = parseDesk(comment.body);
+    if (rerun === undefined && run === undefined && !desk) continue;
     const id = String(comment.id);
     if (db.prepare("SELECT 1 FROM lathe_reruns WHERE comment_id = ?").get(id)) continue;
     if (comment.user?.type === "Bot") continue;
     const author = String(comment.user?.login ?? "");
     const number = Number(/\/issues\/(\d+)$/.exec(String(comment.issue_url ?? ""))?.[1]);
     const pr = target.pulls.find((p) => p.number === number);
-    const command = rerun !== undefined ? "rerun" : "run";
-    if (command === "rerun" && !pr) continue; // an issue, or a closed PR
+    const command = desk ? "ci" : rerun !== undefined ? "rerun" : "run";
 
     let outcome: string;
     let started = false;
     let sha = pr?.head ?? "";
-    if (command === "rerun") {
+    if (desk) {
+      if (desk.mode === "help") outcome = DESK_HELP;
+      else if (desk.mode === "explain" && !(await mayCommand(comment))) outcome = "模型解读仅对组织成员和仓库维护者开放。可以用 `/ci status` 查看状态。";
+      else {
+        let prNumber = pr?.number;
+        if (desk.sha) {
+          sha = String((await api(`/commits/${desk.sha}`).catch(() => null))?.sha ?? "");
+          prNumber = undefined;
+        } else if (!pr) {
+          const issue = await api(`/issues/${number}`);
+          if (issue.pull_request) {
+            sha = String((await api(`/pulls/${number}`)).head.sha);
+            prNumber = number;
+          } else {
+            sha = String((await api(`/commits/${encodeURIComponent((await api("")).default_branch)}`)).sha);
+          }
+        }
+        if (!/^[0-9a-f]{40}$/.test(sha)) outcome = "找不到这个提交。";
+        else {
+          const facts = deskFacts(db, target.pipelines.map(p => p.id), sha, prNumber);
+          outcome = deskSummary(target.repo, sha, facts);
+          if (pr && !desk.sha && !facts.length && !prMayRun(pr)) outcome += "\n此 fork 正在等待维护者添加 `ci-approved`。";
+          if (desk.mode === "explain" && facts.length) outcome += "\n\n" + await explainComment(db, target.repo, id, facts, target.llmFetch);
+        }
+      }
+    } else if (command === "rerun" && !pr) {
+      outcome = "`/rerun` 需要一个打开的 PR；查看已合并提交请用 `/ci status <SHA>`。";
+    } else if (pr && command === "rerun") {
       const names = rerun!;
       const unknown = (names ?? []).filter((n) => !target.checks.includes(n));
       if (!prMayRun(pr!)) {
@@ -204,8 +234,7 @@ export async function handleCommands(db: DB, target: CommandTarget): Promise<{ c
     db.prepare("INSERT INTO lathe_reruns (comment_id, repo, pr, author, outcome, created_at) VALUES (?, ?, ?, ?, ?, ?)").run(id, target.repo, number || 0, author, `/${command}: ${outcome}`, now);
     target.log?.(`[ci-watch] /${command} ${target.repo}#${number} by @${author}: ${outcome}`);
     done.push({ comment: id, outcome });
-    // Started runs speak for themselves; anything else gets a word back.
-    if (!started) await answer(command, author, comment, number, outcome, sha);
+    await answer(command, author, comment, number, outcome, sha, started);
   }
   setState(db, cursorKey, now);
   return done;
@@ -264,14 +293,15 @@ export async function handleCommands(db: DB, target: CommandTarget): Promise<{ c
   }
 
   /** A reply when the App may comment; else a neutral check run on the commit concerned. */
-  async function answer(command: string, author: string, comment: any, number: number, outcome: string, sha: string) {
-    const text = `@${author} 的 [/${command}](${String(comment.html_url ?? "")})：${outcome}`;
+  async function answer(command: string, author: string, comment: any, number: number, outcome: string, sha: string, started: boolean) {
+    const checks = started && sha ? `\n[查看 ${sha.slice(0,7)} 的检查](https://github.com/${target.repo}/commit/${sha}/checks)` : "";
+    const text = `@${author} 的 [/${command}](${String(comment.html_url ?? "")})：${outcome}${checks}`;
     const replied = await fetchImpl(`https://api.github.com/repos/${target.repo}/issues/${number}/comments`, {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json", "user-agent": "iflink", "content-type": "application/json" },
       body: JSON.stringify({ body: text }),
     }).then((r) => r.ok, () => false);
-    if (replied) return;
+    if (replied || started) return; // A started run already has its own Check.
     if (!sha) {
       // Nothing resolved: the repository's default branch head.
       sha = await api("").then((repo: any) => api(`/commits/${encodeURIComponent(repo.default_branch)}`)).then((c: any) => String(c.sha), () => "");
@@ -282,7 +312,7 @@ export async function handleCommands(db: DB, target: CommandTarget): Promise<{ c
       head_sha: sha,
       status: "completed",
       conclusion: "neutral",
-      output: { title: `/${command} 没有执行`, summary: text },
+      output: { title: command === "ci" ? "CI 助手回执" : `/${command} 没有执行`, summary: text },
     }, fetchImpl).catch(() => {});
   }
 }
