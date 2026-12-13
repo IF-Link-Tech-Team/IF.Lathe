@@ -339,7 +339,9 @@ test("comment commands: /rerun and /run follow write access, run_by and the pipe
     comment("dev", 12, "/run nothing"),
   ];
   const outcomes = await handleCommands(db, target);
-  const said = (i: number) => outcomes[i].outcome;
+  assert.match(outcomes.find(o => o.comment === String(comments[4].id))!.outcome, /打开的 PR/);
+  const prior = outcomes.filter(o => o.comment !== String(comments[4].id));
+  const said = (i: number) => prior[i].outcome;
   assert.deepEqual(reruns, [{ pr: 5, names: null, by: "owner" }, { pr: 5, names: ["ios"], by: "alice" }]);
   assert.match(said(2), /mallory 不是组织成员，对仓库也没有写权限/);
   assert.match(said(3), /没有这些检查：nope/);
@@ -360,7 +362,7 @@ test("comment commands: /rerun and /run follow write access, run_by and the pipe
   assert.match(said(15), /没有流水线 nothing（可选：check, deploy, release）/);
   // Replies are refused (no comment permission): neutral check runs instead,
   // on the PR head for /rerun and on the default branch head when no commit resolved.
-  assert.equal(checkRuns.filter((c) => c.name === "rerun").length, 3);
+  assert.equal(checkRuns.filter((c) => c.name === "rerun").length, 4);
   assert.ok(checkRuns.filter((c) => c.name === "run").every((c) => c.conclusion === "neutral" && c.head_sha));
   assert.equal(checkRuns.find((c) => /找不到 no-such-thing/.test(c.output.summary)).head_sha, MAIN);
 
@@ -432,4 +434,95 @@ test("run_by @org: any organization member, once the App may read members; until
   const refused = await handleCommands(db, target("22", missing.fetchImpl));
   assert.match(refused[0].outcome, /不是组织成员/);
   assert.equal(runs.length, 2);
+});
+
+test("comment desk: replies with repo-scoped facts, authorized bounded advice and accepted command receipts", async () => {
+  const project = ensureProject(db);
+  const repo = "acme/desk";
+  const sha = "7".repeat(40);
+  const app = hooks.githubApp(db, project.workspace_id)!;
+  const setup = (name: string, trigger: string, ref: string, check: string) => {
+    const pipe = upsertPipeline(db,project.id,{name,repo:"https://github.com/"+repo+".git",config:{steps:[{name:"unit",run:"true"}]}});
+    const run = startRun(db,pipe.id,{trigger,commit:sha,ref});
+    db.prepare("UPDATE ci_runs SET status='failed', check_run_id=? WHERE id=?").run(check,run.run_id);
+    db.prepare("UPDATE ci_jobs SET steps_json=?,log=? WHERE id=?").run(JSON.stringify([{name:"unit tests",status:"failed"}]),"PRIVATE BUILD OUTPUT",run.job_id);
+    return pipe;
+  };
+  const p = setup("desk/check","pull_request","refs/pull/11/merge","515");
+  setup("desk/check","manual","main","516");
+  setup("other/private","pull_request","refs/pull/11/merge","517");
+  setSecret(db,project.id,"LATHE__LLM_API_KEY","test-desk-key");
+  // No automatic diff-review registration is needed for an authorized question.
+  const posts: string[] = [], prompts: string[] = [];
+  let sequence = 9100, calls = 0;
+  const comments = [["owner","/ci explain\nPRIVATE COMMENT BODY"],["reader","/ci explain"],["reader","/ci status"],["owner","/rerun check"]].map(([login,body])=>({
+    id:++sequence,body,author_association:"NONE",user:{login,type:"User"},issue_url:"https://api.github.com/repos/acme/desk/issues/11",html_url:"https://github.com/acme/desk/pull/11#discussion",
+  }));
+  const target = {
+    repo,github:app,pulls:[{number:11,head:sha,author:"owner",association:"OWNER",fork:false,labels:[]}],
+    checks:["check"],pipelines:[{id:p.id,name:"desk/check",status:"check",config:{steps:[]}}],
+    rerun:()=>{calls++;return ["check"];},run:()=>{throw Error("unexpected run");},
+    fetchImpl: (async (input,init) => {
+      const url=String(input);
+      if(url.endsWith("/access_tokens")) return Response.json({token:"test",expires_at:new Date(Date.now()+3600000).toISOString()},{status:201});
+      if(url.includes("/issues/comments?")) return Response.json(comments);
+      if(url.endsWith("/issues/11/comments")) {posts.push(JSON.parse(String(init?.body)).body); return Response.json({id:42},{status:201});}
+      if(url.endsWith("/permission")) return Response.json({permission:url.includes("/owner/")?"write":"read"});
+      return Response.json({message:"not found"},{status:404});
+    }) as typeof fetch,
+    llmFetch: (async (_input,init) => {
+      prompts.push(String(init?.body));
+      return Response.json({choices:[{message:{content:'{"reply":"看一下失败的测试步骤。"}'}}],usage:{prompt_tokens:28,completion_tokens:8}});
+    }) as typeof fetch,
+  };
+  setState(db,"rerun_since:"+repo,new Date().toISOString());
+  await handleCommands(db,target);
+  assert.equal(posts.length,4);
+  assert.match(posts[0], /DeepSeek：看一下/);
+  assert.match(posts[0], /runs\/515/);
+  assert.doesNotMatch(posts[0], /runs\/(516|517)|PRIVATE/);
+  assert.match(posts[1], /仅对组织成员/);
+  assert.match(posts[2], /unit tests/);
+  assert.match(posts[3], /已重跑.*check[\s\S]*查看 7777777 的检查/);
+  assert.equal(prompts.length,1);
+  assert.doesNotMatch(prompts[0], /PRIVATE|test-desk-key|other\/private/);
+  const usage=db.prepare("SELECT input_tokens,output_tokens FROM lathe_audits WHERE id=?").get("comment:9101");
+  assert.deepEqual([usage?.input_tokens,usage?.output_tokens],[28,8]);
+  await handleCommands(db,target);
+  assert.deepEqual([posts.length,prompts.length,calls],[4,1,1]);
+});
+
+test("automatic PR note: ignore inactive PRs, create once, edit the same comment for the result", async () => {
+  const {syncPrNote}=await import("../src/pr-note.ts");
+  const project=ensureProject(db);
+  const github={...hooks.githubApp(db,project.workspace_id)!,installationId:"37"};
+  const repo="acme/card";
+  const pr={number:7,head:"5".repeat(40),author:"dev",fork:true,association:"FIRST_TIMER",labels:[] as string[]};
+  const pipe=upsertPipeline(db,project.id,{name:"card/unit",repo:"https://github.com/"+repo+".git",config:{steps:[]}});
+  const writes:{method:string;body:string;url:string}[]=[];
+  const f=(async(input,init)=>{
+    const url=String(input);
+    if(url.endsWith("/access_tokens"))return Response.json({token:"fixture",expires_at:new Date(Date.now()+3600000).toISOString()});
+    if(url.endsWith("/app/installations/37"))return Response.json({permissions:{issues:"write",pull_requests:"write"}});
+    if(url.endsWith("/app/installations/36"))return Response.json({permissions:{issues:"write",pull_requests:"read"}});
+    if(init?.method==="POST" || init?.method==="PATCH"){
+      writes.push({method:init.method,body:JSON.parse(String(init.body)).body,url});
+      return Response.json({id:81});
+    }
+    throw Error("unexpected "+url);
+  }) as typeof fetch;
+  await syncPrNote(db,github,repo,pr,[pipe.id],false,f);
+  assert.equal(writes.length,0);
+  await syncPrNote(db,{...github,installationId:"36"},repo,pr,[pipe.id],true,f);
+  assert.equal(writes.length,0);
+  await syncPrNote(db,github,repo,pr,[pipe.id],false,f);
+  assert.match(writes[0].body,/ci-approved/);
+  pr.labels.push("ci-approved");
+  const run=startRun(db,pipe.id,{trigger:"pull_request",ref:"refs/pull/7/merge",commit:pr.head});
+  db.prepare("UPDATE ci_runs SET status='succeeded',check_run_id='902' WHERE id=?").run(run.run_id);
+  await syncPrNote(db,github,repo,pr,[pipe.id],false,f);
+  await syncPrNote(db,github,repo,pr,[pipe.id],false,f);
+  assert.deepEqual(writes.map(w=>w.method),["POST","PATCH"]);
+  assert.match(writes[1].url,/issues\/comments\/81$/);
+  assert.match(writes[1].body,/runs\/902.*通过/);
 });
