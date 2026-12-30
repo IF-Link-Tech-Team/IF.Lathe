@@ -120,6 +120,7 @@ cat > "$AGENTS/$LABEL-tunnel.plist" <<EOF
     <string>-o</string><string>StrictHostKeyChecking=yes</string>
     <string>-o</string><string>UserKnownHostsFile=$ROOT/secrets/known_hosts</string>
     <string>-o</string><string>ExitOnForwardFailure=yes</string>
+    <string>-o</string><string>ConnectTimeout=15</string>
     <string>-o</string><string>ServerAliveInterval=30</string>
     <string>-o</string><string>ServerAliveCountMax=3</string>
     <string>-L</string><string>127.0.0.1:$PORT:$CONTROL_ADDR</string>
