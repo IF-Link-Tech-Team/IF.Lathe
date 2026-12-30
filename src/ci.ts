@@ -486,10 +486,19 @@ export function startRun(
   const runId = id("run");
   const jobId = id("job");
   const ts = nowIso();
-  db.prepare("INSERT INTO ci_runs (id, pipeline_id, project_id, trigger, ref, commit_sha, status, created_by, created_at, inputs_json) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)").run(
-    runId, pipelineId, pipeline.project_id, input.trigger ?? "manual", input.ref ?? "", input.commit ?? "", input.createdBy ?? "", ts, JSON.stringify(inputs),
-  );
-  db.prepare("INSERT INTO ci_jobs (id, run_id, status, steps_json, created_at) VALUES (?, ?, 'queued', '[]', ?)").run(jobId, runId, ts);
+  // A run without its job would suppress later polls of the same head.
+  // A savepoint also works when the caller owns an outer transaction.
+  db.exec("SAVEPOINT enqueue_run");
+  try {
+    db.prepare("INSERT INTO ci_runs (id, pipeline_id, project_id, trigger, ref, commit_sha, status, created_by, created_at, inputs_json) VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)").run(
+      runId, pipelineId, pipeline.project_id, input.trigger ?? "manual", input.ref ?? "", input.commit ?? "", input.createdBy ?? "", ts, JSON.stringify(inputs),
+    );
+    db.prepare("INSERT INTO ci_jobs (id, run_id, status, steps_json, created_at) VALUES (?, ?, 'queued', '[]', ?)").run(jobId, runId, ts);
+    db.exec("RELEASE enqueue_run");
+  } catch (error) {
+    if (db.isTransaction) db.exec("ROLLBACK TO enqueue_run; RELEASE enqueue_run");
+    throw error;
+  }
   return { run_id: runId, job_id: jobId, status: "queued" };
 }
 

@@ -91,6 +91,26 @@ test("pipeline files: clone URL, dormant files run only by hand, review follows 
   assert.deepEqual(parseSchedule("17 3 * * 1"), { kind: "cron", fields: [17, 3, -1, -1, 1] });
 });
 
+test("a failed job insert never leaves a queued run behind", () => {
+  const project = ensureProject(db);
+  db.exec("BEGIN");
+  try {
+    const pipeline = upsertPipeline(db, project.id, {
+      name: "repo/atomic",
+      repo: origin,
+      config: { steps: [{ name: "check", run: "true" }] },
+    });
+    db.exec("CREATE TEMP TRIGGER reject_job BEFORE INSERT ON ci_jobs BEGIN SELECT RAISE(ABORT, 'cannot enqueue'); END");
+    assert.throws(() => startRun(db, pipeline.id), /cannot enqueue/);
+    assert.equal(db.prepare("SELECT id FROM ci_runs WHERE pipeline_id=?").get(pipeline.id), undefined);
+    db.exec("DROP TRIGGER reject_job");
+    const run = startRun(db, pipeline.id);
+    assert.equal(runDetail(db, project.id, run.run_id).job.id, run.job_id);
+  } finally {
+    db.exec("ROLLBACK");
+  }
+});
+
 test("a runner runs a pipeline end to end with a vault secret, redacted in its log", async () => {
   const project = ensureProject(db);
   const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: origin, encoding: "utf8" }).trim();
